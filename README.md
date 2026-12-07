@@ -4,8 +4,8 @@ A working implementation of the **transactional outbox pattern**: an orders
 service that writes each order and its domain event in **one database
 transaction**, a lease-based relay worker that publishes to **Redis
 Streams** without holding database locks across the network call, and an
-idempotent consumer with **Pending Entries List (PEL) recovery** that
-absorbs the resulting at-least-once delivery.
+idempotent consumer worker with **Pending Entries List (PEL) recovery**
+that absorbs the resulting at-least-once delivery.
 
 Stack: Python 3.12, FastAPI, SQLAlchemy 2, Alembic, PostgreSQL (Docker
 Compose), Redis Streams, SQLite for fast tests, pytest, Ruff, GitHub
@@ -27,7 +27,7 @@ flowchart LR
     api -->|"one transaction order row plus outbox row"| pg[("PostgreSQL")]
     relay["Relay worker lease claim"] -->|"claim pending events"| pg
     relay -->|"XADD"| redis[("Redis Stream orders.events")]
-    consumer["Consumer group"] -->|"XAUTOCLAIM then XREADGROUP"| redis
+    consumer["Consumer worker"] -->|"XAUTOCLAIM then XREADGROUP"| redis
     consumer -->|"dedupe row plus projection then XACK"| pg
 ```
 
@@ -117,10 +117,16 @@ structured JSON with correlation, event and broker message ids.
 
 ## Run it
 
-Full stack (PostgreSQL + Redis + migrations + API + worker). Migrations
-are an independent deployment step: the `migrate` service runs
-`alembic upgrade head` to completion before the API and worker start;
-neither process creates schema at startup.
+Full stack (PostgreSQL + Redis + migrations + API + relay worker +
+consumer worker), so the whole flow API -> outbox -> relay -> Redis
+Stream -> consumer -> projection runs end to end. Migrations are an
+independent deployment step: the `migrate` service runs
+`alembic upgrade head` to completion before the API and workers start;
+none of them creates schema at startup. The consumer worker
+(`python -m app.consumer_worker`) ensures its consumer group, then
+loops XAUTOCLAIM recovery + XREADGROUP with error backoff;
+SIGTERM/SIGINT finish the current batch before exiting. Give each
+replica a unique `CONSUMER_NAME` when scaling.
 
 ```bash
 docker compose up --build
@@ -129,6 +135,7 @@ curl -X POST localhost:8000/orders \
   -H 'Idempotency-Key: demo-order-1' \
   -d '{"customer_reference": "demo-1", "amount_cents": 12990}'
 curl localhost:8000/metrics
+docker compose logs consumer
 docker compose exec redis redis-cli XRANGE orders.events - +
 ```
 
@@ -174,6 +181,7 @@ real volume before adding more indexes; each one taxes writes.
 | --- | --- |
 | Atomic order + event, idempotency key | Implemented, tested incl. concurrent same-key |
 | Lease claiming, publish outside transaction | Implemented, tested incl. crash windows |
+| Consumer worker process + Compose service | Implemented, loop/shutdown/backoff tested with fakes; full stack runnable via Compose, not deployed anywhere |
 | PEL recovery via XAUTOCLAIM | Implemented, tested against a PEL-faithful fake; real-Redis test gated by `TEST_REDIS_URL` runs in CI |
 | Jittered backoff, dead-letter | Implemented, bounds tested |
 | Per-aggregate consumer serialization | Implemented (advisory lock on PostgreSQL, in-process on SQLite), concurrent test |
@@ -198,8 +206,9 @@ crash between publish and finalize, concurrent relays and consumers,
 jitter bounds, idempotency replay/conflict/concurrency, cursor
 pagination and filters, readiness 503, expanded metrics (SQL
 aggregates), config
-validation, Alembic cycle on SQLite and PostgreSQL, README Mermaid
-syntax guard.
+validation, consumer worker loop/shutdown/error-backoff, Compose
+consumer service wiring, Alembic cycle on SQLite and PostgreSQL,
+README Mermaid syntax guard.
 
 PostgreSQL and Redis integration tests are gated by `TEST_DATABASE_URL`
 and `TEST_REDIS_URL` and run in CI with real services; they are skipped
@@ -212,6 +221,7 @@ See `.env.example`: `DATABASE_URL`, `REDIS_URL`, `OUTBOX_STREAM`,
 `RELAY_POLL_INTERVAL_SECONDS`, `RELAY_BATCH_SIZE`, `RELAY_MAX_ATTEMPTS`,
 `RELAY_BACKOFF_BASE_SECONDS`, `RELAY_BACKOFF_CAP_SECONDS`,
 `RELAY_LEASE_SECONDS`, `CONSUMER_GROUP`, `CONSUMER_NAME`,
+`CONSUMER_POLL_INTERVAL_SECONDS`, `CONSUMER_BATCH_SIZE`,
 `CONSUMER_MIN_IDLE_MS`, `CONSUMER_RECLAIM_BATCH`. Invalid values fail at
 startup with a clear message.
 

@@ -23,6 +23,8 @@ class Settings:
     relay_lease_seconds: float = 30.0
     consumer_group: str = "order-projection"
     consumer_name: str = "consumer-1"
+    consumer_poll_interval_seconds: float = 1.0
+    consumer_batch_size: int = 50
     consumer_min_idle_ms: int = 60_000
     consumer_reclaim_batch: int = 50
 
@@ -46,6 +48,10 @@ class Settings:
             problems.append("backoff_cap_seconds must be >= backoff_base_seconds")
         if self.relay_lease_seconds <= 0:
             problems.append("relay_lease_seconds must be > 0")
+        if self.consumer_poll_interval_seconds <= 0:
+            problems.append("consumer_poll_interval_seconds must be > 0")
+        if self.consumer_batch_size <= 0:
+            problems.append("consumer_batch_size must be > 0")
         if self.consumer_min_idle_ms < 0:
             problems.append("consumer_min_idle_ms must be >= 0")
         if self.consumer_reclaim_batch <= 0:
@@ -75,6 +81,10 @@ class Settings:
             relay_lease_seconds=_env_number("RELAY_LEASE_SECONDS", "30.0", float),
             consumer_group=os.getenv("CONSUMER_GROUP", cls.consumer_group),
             consumer_name=os.getenv("CONSUMER_NAME", cls.consumer_name),
+            consumer_poll_interval_seconds=_env_number(
+                "CONSUMER_POLL_INTERVAL_SECONDS", "1.0", float
+            ),
+            consumer_batch_size=_env_number("CONSUMER_BATCH_SIZE", "50", int),
             consumer_min_idle_ms=_env_number("CONSUMER_MIN_IDLE_MS", "60000", int),
             consumer_reclaim_batch=_env_number("CONSUMER_RECLAIM_BATCH", "50", int),
         )

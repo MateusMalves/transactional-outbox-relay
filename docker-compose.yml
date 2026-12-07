@@ -27,7 +27,7 @@ services:
     build: .
     command: ["alembic", "upgrade", "head"]
     environment:
-      DATABASE_URL: postgresql+psycopg://outbox:outbox@postgres:5432/outbox
+      DATABASE_URL: postgresql+psycopg://outbox:outbox-demo-password@postgres:5432/outbox
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,6 +53,24 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://outbox:outbox-demo-password@postgres:5432/outbox
       REDIS_URL: redis://redis:6379/0
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  # Consumer half of the end-to-end stack: XAUTOCLAIM PEL recovery +
+  # XREADGROUP, idempotent projection writes. Give each replica a unique
+  # CONSUMER_NAME when scaling, or they share one PEL identity.
+  consumer:
+    build: .
+    command: ["python", "-m", "app.consumer_worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://outbox:outbox-demo-password@postgres:5432/outbox
+      REDIS_URL: redis://redis:6379/0
+      CONSUMER_NAME: consumer-1
     depends_on:
       postgres:
         condition: service_healthy
