@@ -20,13 +20,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
       - name: Ruff lint
-        run: ruff check app tests scripts
+        run: ruff check app tests scripts migrations
       - name: Ruff format check
-        run: ruff format --check app tests scripts
+        run: ruff format --check app tests scripts migrations
       - name: Unit tests (SQLite)
-        run: python -m pytest -q -m "not postgres"
+        run: python -m pytest -q -m "not postgres and not redis"
 
-  postgres-integration:
+  integration:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -42,8 +42,18 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       TEST_DATABASE_URL: postgresql+psycopg://outbox:outbox-ci-password@localhost:5432/outbox_test
+      TEST_REDIS_URL: redis://localhost:6379/0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,8 +62,8 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
-      - name: PostgreSQL integration tests (SKIP LOCKED claiming)
-        run: python -m pytest -q -m postgres
+      - name: Integration tests (PostgreSQL lease claiming, Redis PEL recovery)
+        run: python -m pytest -q -m "postgres or redis"
 
   docker-build:
     runs-on: ubuntu-latest
