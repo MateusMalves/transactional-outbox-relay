@@ -8,7 +8,7 @@ from app.publisher import InMemoryPublisher
 from app.relay import Relay, claim_query
 from app.services import create_order, transition_order
 
-NOW = datetime(2026, 12, 6, 12, 0, tzinfo=UTC)
+NOW = datetime(2030, 1, 1, 12, 0, tzinfo=UTC)  # safely after real creation times
 
 
 def _events(db):
@@ -38,7 +38,13 @@ def test_relay_retries_with_backoff_then_succeeds(sessions):
     create_order(db, customer_reference="cust-1", amount_cents=1000)
     db.close()
     publisher = InMemoryPublisher(fail_times=1)
-    relay = Relay(sessions, publisher, max_attempts=3, backoff_base_seconds=10.0)
+    relay = Relay(
+        sessions,
+        publisher,
+        max_attempts=3,
+        backoff_base_seconds=10.0,
+        random_source=lambda: 1.0,  # equal jitter at its cap: exactly 10s
+    )
     t0 = NOW + timedelta(days=1)
 
     stats = relay.poll_once(now=t0)
@@ -87,9 +93,9 @@ def test_relay_dead_letters_after_max_attempts(sessions):
 
 def test_per_aggregate_ordering_blocks_later_sequence(sessions):
     db = sessions()
-    order = create_order(db, customer_reference="cust-1", amount_cents=1000)
+    order, _ = create_order(db, customer_reference="cust-1", amount_cents=1000)
     transition_order(db, order.id, OrderStatus.CONFIRMED)
-    other = create_order(db, customer_reference="cust-2", amount_cents=2000)
+    other, _ = create_order(db, customer_reference="cust-2", amount_cents=2000)
     db.close()
 
     publisher = InMemoryPublisher(fail_times=1)  # first publish attempt fails

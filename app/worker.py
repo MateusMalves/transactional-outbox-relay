@@ -1,14 +1,15 @@
 """Relay worker: poll the outbox and publish to Redis Streams.
 
-Run: python -m app.worker
-Multiple replicas are safe on PostgreSQL (FOR UPDATE SKIP LOCKED).
+Run: python -m app.worker (after `alembic upgrade head`).
+Multiple replicas are safe: lease claiming on PostgreSQL uses
+FOR UPDATE SKIP LOCKED for the short claim transaction only.
 """
 
 import logging
 import time
 
 from app.config import Settings
-from app.database import Base, make_engine, make_session_factory
+from app.database import make_engine, make_session_factory
 from app.logging_config import configure_logging
 from app.publisher import RedisStreamsPublisher
 from app.relay import Relay
@@ -20,13 +21,13 @@ def main() -> None:
     settings = Settings.from_env()
     configure_logging()
     engine = make_engine(settings.database_url)
-    Base.metadata.create_all(engine)
     relay = Relay(
         make_session_factory(engine),
         RedisStreamsPublisher(settings.redis_url, settings.stream),
         max_attempts=settings.max_attempts,
         backoff_base_seconds=settings.backoff_base_seconds,
         backoff_cap_seconds=settings.backoff_cap_seconds,
+        lease_seconds=settings.relay_lease_seconds,
     )
     logger.info("relay worker started")
     try:

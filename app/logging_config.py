@@ -17,7 +17,13 @@ class JsonFormatter(logging.Formatter):
             "message": record.getMessage(),
             "correlation_id": correlation_id_var.get(),
         }
-        for key in ("event_id", "aggregate_id", "event_type", "attempts"):
+        for key in (
+            "event_id",
+            "aggregate_id",
+            "event_type",
+            "attempts",
+            "broker_message_id",
+        ):
             if hasattr(record, key):
                 payload[key] = getattr(record, key)
         if record.exc_info:

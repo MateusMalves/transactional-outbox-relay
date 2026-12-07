@@ -14,11 +14,11 @@ from app.services import create_order, transition_order
 def main() -> None:
     settings = Settings.from_env()
     engine = make_engine(settings.database_url)
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(engine)  # demo convenience; deployments use Alembic
     sessions = make_session_factory(engine)
     db = sessions()
     try:
-        order = create_order(
+        order, _ = create_order(
             db, customer_reference="demo-customer-1", amount_cents=12990
         )
         transition_order(db, order.id, OrderStatus.CONFIRMED)

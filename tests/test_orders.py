@@ -15,7 +15,7 @@ def _counts(db):
 
 def test_create_order_writes_order_and_event_together(sessions):
     db = sessions()
-    order = create_order(db, customer_reference="cust-1", amount_cents=5000)
+    order, _ = create_order(db, customer_reference="cust-1", amount_cents=5000)
     events = db.scalars(select(OutboxEvent)).all()
     assert len(events) == 1
     assert events[0].aggregate_id == order.id
@@ -43,7 +43,7 @@ def test_failure_at_commit_rolls_back_both_rows(sessions, monkeypatch):
 
 def test_transition_appends_sequenced_event_atomically(sessions):
     db = sessions()
-    order = create_order(db, customer_reference="cust-1", amount_cents=5000)
+    order, _ = create_order(db, customer_reference="cust-1", amount_cents=5000)
     transition_order(db, order.id, OrderStatus.CONFIRMED)
     events = db.scalars(select(OutboxEvent).order_by(OutboxEvent.sequence)).all()
     assert [e.event_type for e in events] == ["order.created", "order.confirmed"]
@@ -53,7 +53,7 @@ def test_transition_appends_sequenced_event_atomically(sessions):
 
 def test_invalid_transition_writes_no_event(sessions):
     db = sessions()
-    order = create_order(db, customer_reference="cust-1", amount_cents=5000)
+    order, _ = create_order(db, customer_reference="cust-1", amount_cents=5000)
     transition_order(db, order.id, OrderStatus.CANCELLED)
     with pytest.raises(InvalidTransition):
         transition_order(db, order.id, OrderStatus.CONFIRMED)

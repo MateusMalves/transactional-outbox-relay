@@ -2,13 +2,11 @@ import json
 import logging
 from typing import Protocol
 
-from app.models import OutboxEvent
-
 logger = logging.getLogger("outbox.publisher")
 
 
 class Publisher(Protocol):
-    def publish(self, event: OutboxEvent) -> str:
+    def publish(self, event) -> str:
         """Publish one event, return the broker message id. Raise on failure."""
         ...
 
@@ -20,7 +18,10 @@ class InMemoryPublisher:
         self.messages: list[dict] = []
         self.fail_times = fail_times
 
-    def publish(self, event: OutboxEvent) -> str:
+    def ping(self) -> bool:
+        return True
+
+    def publish(self, event) -> str:
         if self.fail_times > 0:
             self.fail_times -= 1
             raise ConnectionError("simulated broker failure")
@@ -54,7 +55,10 @@ class RedisStreamsPublisher:
 
             self._client = redis.Redis.from_url(redis_url, decode_responses=True)
 
-    def publish(self, event: OutboxEvent) -> str:
+    def ping(self) -> bool:
+        return bool(self._client.ping())
+
+    def publish(self, event) -> str:
         fields = {
             "event_id": event.id,
             "aggregate_type": event.aggregate_type,
@@ -71,6 +75,7 @@ class RedisStreamsPublisher:
                 "event_id": event.id,
                 "aggregate_id": event.aggregate_id,
                 "event_type": event.event_type,
+                "broker_message_id": str(message_id),
             },
         )
         return str(message_id)

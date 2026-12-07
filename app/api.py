@@ -1,17 +1,19 @@
+import base64
+import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import services
 from app.logging_config import correlation_id_var, new_correlation_id
-from app.models import Order, OrderStatus, OutboxEvent, OutboxStatus
-from app.schemas import OrderCreate, OrderOut, OutboxEventOut
+from app.models import Order, OrderStatus, OutboxEvent, OutboxStatus, ProcessedEvent
+from app.schemas import OrderCreate, OrderOut, OutboxEventOut, OutboxEventPage
 
 logger = logging.getLogger("outbox.api")
 
@@ -29,10 +31,36 @@ def _error(status: int, code: str, message: str) -> JSONResponse:
     )
 
 
-def create_app(session_factory, relay=None) -> FastAPI:
+def _aware(value: datetime | None) -> datetime | None:
+    if value is not None and value.tzinfo is None:  # SQLite drops tzinfo
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def _encode_cursor(event: OutboxEvent) -> str:
+    raw = json.dumps([_aware(event.created_at).isoformat(), event.id]).encode()
+    return base64.urlsafe_b64encode(raw).decode()
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        created_raw, event_id = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        created = datetime.fromisoformat(created_raw)
+        if created.tzinfo is None or not isinstance(event_id, str) or not event_id:
+            raise ValueError
+        return created, event_id
+    except Exception as exc:
+        raise ValueError("invalid cursor") from exc
+
+
+def create_app(
+    session_factory, relay=None, consumer=None, redis_client=None
+) -> FastAPI:
     app = FastAPI(title="Transactional Outbox Relay", version="0.1.0")
     app.state.sessions = session_factory
     app.state.relay = relay
+    app.state.consumer = consumer
+    app.state.redis_client = redis_client
 
     @app.middleware("http")
     async def correlation(request: Request, call_next):
@@ -73,16 +101,59 @@ def create_app(session_factory, relay=None) -> FastAPI:
 
     @app.get("/health")
     def health():
+        """Liveness only: the process is up. Dependencies are /ready."""
         return {"status": "ok"}
 
-    @app.post("/orders", status_code=201, response_model=OrderOut)
-    def create_order(payload: OrderCreate, db: Session = Depends(get_db)):
-        order = services.create_order(
-            db,
-            customer_reference=payload.customer_reference,
-            amount_cents=payload.amount_cents,
-            currency=payload.currency,
+    @app.get("/ready")
+    def ready(db: Session = Depends(get_db)):
+        checks = {"database": "ok", "redis": "not_configured"}
+        ok = True
+        try:
+            db.execute(text("SELECT 1"))
+        except Exception:
+            checks["database"] = "unavailable"
+            ok = False
+        publisher = getattr(relay, "_publisher", None)
+        ping = None
+        if redis_client is not None:
+            ping = redis_client.ping
+        elif publisher is not None and hasattr(publisher, "ping"):
+            ping = publisher.ping
+        if ping is not None:
+            try:
+                checks["redis"] = "ok" if ping() else "unavailable"
+            except Exception:
+                checks["redis"] = "unavailable"
+            ok = ok and checks["redis"] == "ok"
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={"status": "ready" if ok else "not_ready", "checks": checks},
         )
+
+    @app.post("/orders", status_code=201, response_model=OrderOut)
+    def create_order(
+        payload: OrderCreate,
+        response: Response,
+        db: Session = Depends(get_db),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ):
+        if idempotency_key is not None and not (1 <= len(idempotency_key) <= 200):
+            return _error(422, "validation_error", "Idempotency-Key length 1..200")
+        try:
+            order, replayed = services.create_order(
+                db,
+                customer_reference=payload.customer_reference,
+                amount_cents=payload.amount_cents,
+                currency=payload.currency,
+                idempotency_key=idempotency_key,
+            )
+        except services.IdempotencyConflict:
+            return _error(
+                409,
+                "idempotency_conflict",
+                "Idempotency-Key already used with a different payload",
+            )
+        response.headers["Idempotency-Replayed"] = "true" if replayed else "false"
         return order_out(order)
 
     @app.get("/orders/{order_id}", response_model=OrderOut)
@@ -109,36 +180,68 @@ def create_app(session_factory, relay=None) -> FastAPI:
     def cancel_order(order_id: str, db: Session = Depends(get_db)):
         return _transition(order_id, OrderStatus.CANCELLED, db)
 
-    @app.get("/outbox/events", response_model=list[OutboxEventOut])
+    @app.get("/outbox/events", response_model=OutboxEventPage)
     def list_events(
         status: OutboxStatus | None = None,
+        aggregate_id: str | None = None,
+        event_type: str | None = None,
+        created_from: datetime | None = None,
+        created_to: datetime | None = None,
+        cursor: str | None = None,
         limit: int = Query(default=50, ge=1, le=200),
         db: Session = Depends(get_db),
     ):
-        stmt = select(OutboxEvent).order_by(
-            OutboxEvent.created_at, OutboxEvent.aggregate_id, OutboxEvent.sequence
-        )
+        """Cursor pagination over stable (created_at, id) order, no OFFSET."""
+        stmt = select(OutboxEvent).order_by(OutboxEvent.created_at, OutboxEvent.id)
         if status is not None:
             stmt = stmt.where(OutboxEvent.status == status)
-        events = db.scalars(stmt.limit(limit)).all()
-        return [
-            OutboxEventOut(
-                id=e.id,
-                aggregate_id=e.aggregate_id,
-                sequence=e.sequence,
-                event_type=e.event_type,
-                status=e.status.value,
-                attempts=e.attempts,
-                last_error=e.last_error,
-                created_at=e.created_at,
-                published_at=e.published_at,
+        if aggregate_id is not None:
+            stmt = stmt.where(OutboxEvent.aggregate_id == aggregate_id)
+        if event_type is not None:
+            stmt = stmt.where(OutboxEvent.event_type == event_type)
+        if created_from is not None:
+            stmt = stmt.where(OutboxEvent.created_at >= created_from)
+        if created_to is not None:
+            stmt = stmt.where(OutboxEvent.created_at <= created_to)
+        if cursor is not None:
+            try:
+                cursor_created, cursor_id = _decode_cursor(cursor)
+            except ValueError:
+                return _error(422, "invalid_cursor", "cursor is malformed")
+            stmt = stmt.where(
+                or_(
+                    OutboxEvent.created_at > cursor_created,
+                    and_(
+                        OutboxEvent.created_at == cursor_created,
+                        OutboxEvent.id > cursor_id,
+                    ),
+                )
             )
-            for e in events
-        ]
+        events = db.scalars(stmt.limit(limit + 1)).all()
+        page = events[:limit]
+        return OutboxEventPage(
+            items=[
+                OutboxEventOut(
+                    id=e.id,
+                    aggregate_type=e.aggregate_type,
+                    aggregate_id=e.aggregate_id,
+                    sequence=e.sequence,
+                    event_type=e.event_type,
+                    status=e.status.value,
+                    attempts=e.attempts,
+                    last_error=e.last_error,
+                    created_at=e.created_at,
+                    published_at=e.published_at,
+                    broker_message_id=e.broker_message_id,
+                    correlation_id=e.correlation_id,
+                )
+                for e in page
+            ],
+            next_cursor=_encode_cursor(page[-1]) if len(events) > limit else None,
+        )
 
     @app.post("/relay/run-once")
     def run_relay_once():
-        """Demo/ops trigger; in production the worker loop does this."""
         if app.state.relay is None:
             return _error(503, "relay_unavailable", "relay not configured")
         stats = app.state.relay.poll_once()
@@ -146,31 +249,82 @@ def create_app(session_factory, relay=None) -> FastAPI:
             "published": stats.published,
             "failed": stats.failed,
             "dead": stats.dead,
+            "recovered_leases": stats.recovered_leases,
         }
 
     @app.get("/metrics")
     def metrics(db: Session = Depends(get_db)):
+        now = datetime.now(UTC)
         rows = db.execute(
             select(OutboxEvent.status, func.count()).group_by(OutboxEvent.status)
         ).all()
         counts = {status.value: count for status, count in rows}
+
+        def age_of(value):
+            value = _aware(value)
+            return None if value is None else max(0.0, (now - value).total_seconds())
+
         oldest_pending = db.scalar(
             select(func.min(OutboxEvent.created_at)).where(
-                OutboxEvent.status == OutboxStatus.PENDING
+                OutboxEvent.status.in_([OutboxStatus.PENDING, OutboxStatus.PROCESSING])
             )
         )
-        age = None
-        if oldest_pending is not None:
-            if oldest_pending.tzinfo is None:  # SQLite drops tzinfo
-                oldest_pending = oldest_pending.replace(tzinfo=UTC)
-            age = max(0.0, (datetime.now(UTC) - oldest_pending).total_seconds())
+        oldest_dead = db.scalar(
+            select(func.min(OutboxEvent.dead_at)).where(
+                OutboxEvent.status == OutboxStatus.DEAD
+            )
+        )
+        published_rows = db.execute(
+            select(OutboxEvent.created_at, OutboxEvent.published_at).where(
+                OutboxEvent.status == OutboxStatus.PUBLISHED,
+                OutboxEvent.published_at.is_not(None),
+            )
+        ).all()
+        latencies = [
+            (_aware(published) - _aware(created)).total_seconds()
+            for created, published in published_rows
+        ]
+        recent = sum(
+            1
+            for _created, published in published_rows
+            if _aware(published) >= now - timedelta(seconds=60)
+        )
+        redis_pending = None
+        if consumer is not None:
+            try:
+                redis_pending = consumer.pending_count()
+            except Exception:
+                redis_pending = None
         return {
             "outbox_events": {
                 "pending": counts.get("pending", 0),
+                "processing": counts.get("processing", 0),
                 "published": counts.get("published", 0),
                 "dead": counts.get("dead", 0),
             },
-            "oldest_pending_age_seconds": age,
+            "oldest_pending_age_seconds": age_of(oldest_pending),
+            "oldest_dead_age_seconds": age_of(oldest_dead),
+            "publish_attempts_total": db.scalar(
+                select(func.coalesce(func.sum(OutboxEvent.attempts), 0))
+            )
+            or 0,
+            "dead_letter_total": counts.get("dead", 0),
+            "avg_publish_latency_seconds": (
+                sum(latencies) / len(latencies) if latencies else None
+            ),
+            "publish_rate_last_60s_per_minute": recent,
+            "redis_pending_count": redis_pending,
+            "consumer": {
+                "recovered_total": getattr(consumer, "recovered_total", None),
+                "processed_total": db.scalar(
+                    select(func.count()).select_from(ProcessedEvent)
+                )
+                or 0,
+                "avg_processing_ms": db.scalar(
+                    select(func.avg(ProcessedEvent.processing_duration_ms))
+                ),
+                "last_processing_ms": getattr(consumer, "last_processing_ms", None),
+            },
             "orders": db.scalar(select(func.count()).select_from(Order)) or 0,
         }
 

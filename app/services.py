@@ -1,11 +1,15 @@
+import hashlib
+import json
 import logging
+import threading
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.logging_config import correlation_id_var
-from app.models import Order, OrderStatus, OutboxEvent
+from app.models import IdempotencyKey, Order, OrderStatus, OutboxEvent
 
 logger = logging.getLogger("outbox.orders")
 
@@ -22,6 +26,26 @@ class OrderNotFound(Exception):
 
 class InvalidTransition(Exception):
     pass
+
+
+class IdempotencyConflict(Exception):
+    pass
+
+
+_key_locks: dict[str, threading.Lock] = {}
+_key_locks_guard = threading.Lock()
+
+
+def _fingerprint(customer_reference: str, amount_cents: int, currency: str) -> str:
+    canonical = json.dumps(
+        {
+            "customer_reference": customer_reference,
+            "amount_cents": amount_cents,
+            "currency": currency.upper(),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _event_for(order: Order, event_type: str) -> OutboxEvent:
@@ -43,13 +67,44 @@ def _event_for(order: Order, event_type: str) -> OutboxEvent:
 
 
 def create_order(
-    db: Session, *, customer_reference: str, amount_cents: int, currency: str = "BRL"
-) -> Order:
-    """Write the order and its outbox event in ONE transaction.
+    db: Session,
+    *,
+    customer_reference: str,
+    amount_cents: int,
+    currency: str = "BRL",
+    idempotency_key: str | None = None,
+) -> tuple[Order, bool]:
+    """Write order + outbox event (+ idempotency key) in ONE transaction.
 
-    Either both rows commit or neither does: there is no window where the
-    order exists but the event was never recorded (the dual-write problem).
+    Returns (order, replayed). With an Idempotency-Key, a retry with the
+    same payload returns the original order instead of creating a second
+    order/event; the same key with a different payload conflicts. The
+    unique key row commits atomically with the order, so concurrent
+    retries cannot both win (the loser rolls back and re-reads).
     """
+    if idempotency_key is not None:
+        # Serialize same-key callers in-process; the unique constraint is
+        # the cross-process guard.
+        with _key_locks_guard:
+            lock = _key_locks.setdefault(idempotency_key, threading.Lock())
+        with lock:
+            return _create_order(
+                db, customer_reference, amount_cents, currency, idempotency_key
+            )
+    return _create_order(db, customer_reference, amount_cents, currency, None)
+
+
+def _create_order(db, customer_reference, amount_cents, currency, idempotency_key):
+    fingerprint = _fingerprint(customer_reference, amount_cents, currency)
+    if idempotency_key is not None:
+        existing = db.get(IdempotencyKey, idempotency_key)
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                db.rollback()
+                raise IdempotencyConflict(idempotency_key)
+            order = db.get(Order, existing.order_id)
+            db.rollback()
+            return order, True
     order = Order(
         customer_reference=customer_reference,
         amount_cents=amount_cents,
@@ -57,10 +112,28 @@ def create_order(
     )
     try:
         db.add(order)
-        db.flush()  # assigns order.id without committing
+        db.flush()
         event = _event_for(order, "order.created")
         db.add(event)
+        if idempotency_key is not None:
+            db.add(
+                IdempotencyKey(
+                    key=idempotency_key, fingerprint=fingerprint, order_id=order.id
+                )
+            )
         db.commit()
+    except IntegrityError:
+        db.rollback()
+        if idempotency_key is None:
+            raise
+        existing = db.get(IdempotencyKey, idempotency_key)
+        if existing is None:
+            raise
+        if existing.fingerprint != fingerprint:
+            raise IdempotencyConflict(idempotency_key) from None
+        order = db.get(Order, existing.order_id)
+        db.rollback()
+        return order, True
     except Exception:
         db.rollback()
         raise
@@ -72,7 +145,7 @@ def create_order(
             "event_type": event.event_type,
         },
     )
-    return order
+    return order, False
 
 
 def transition_order(db: Session, order_id: str, target: OrderStatus) -> Order:

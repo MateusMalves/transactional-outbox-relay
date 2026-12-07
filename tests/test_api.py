@@ -14,18 +14,28 @@ def test_create_confirm_and_metrics_flow(client):
     order_id = created.json()["id"]
 
     metrics = client.get("/metrics").json()
-    assert metrics["outbox_events"] == {"pending": 1, "published": 0, "dead": 0}
+    assert metrics["outbox_events"] == {
+        "pending": 1,
+        "processing": 0,
+        "published": 0,
+        "dead": 0,
+    }
     assert metrics["oldest_pending_age_seconds"] is not None
 
     relayed = client.post("/relay/run-once").json()
-    assert relayed == {"published": 1, "failed": 0, "dead": 0}
+    assert relayed == {
+        "published": 1,
+        "failed": 0,
+        "dead": 0,
+        "recovered_leases": 0,
+    }
 
     confirmed = client.post(f"/orders/{order_id}/confirm")
     assert confirmed.status_code == 200
     assert confirmed.json()["status"] == "confirmed"
     assert confirmed.json()["version"] == 2
 
-    events = client.get("/outbox/events").json()
+    events = client.get("/outbox/events").json()["items"]
     assert [e["event_type"] for e in events] == ["order.created", "order.confirmed"]
     assert events[0]["status"] == "published"
     assert events[1]["status"] == "pending"

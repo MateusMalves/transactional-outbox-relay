@@ -6,6 +6,7 @@ from app.consumer import RedisStreamConsumer, apply_order_event
 from app.models import OrderProjection, ProcessedEvent
 from app.publisher import RedisStreamsPublisher
 from app.services import create_order
+from tests.fake_redis import FakeRedis
 
 PAYLOAD = {
     "order_id": "order-1",
@@ -42,33 +43,9 @@ def test_consumer_projection_advances_and_ignores_stale(sessions):
     db.close()
 
 
-class FakeRedis:
-    def __init__(self):
-        self.stream = []
-        self.acked = []
-        self.groups = set()
-
-    def xadd(self, stream, fields):
-        message_id = f"{len(self.stream) + 1}-0"
-        self.stream.append((message_id, fields))
-        return message_id
-
-    def xgroup_create(self, stream, group, id="0", mkstream=False):
-        if group in self.groups:
-            raise Exception("BUSYGROUP Consumer Group name already exists")
-        self.groups.add(group)
-
-    def xreadgroup(self, group, consumer, streams, count=50, block=1000):
-        pending = [m for m in self.stream if m[0] not in self.acked]
-        return [("orders.events", pending[:count])] if pending else []
-
-    def xack(self, stream, group, message_id):
-        self.acked.append(message_id)
-
-
 def test_redis_publisher_and_stream_consumer_round_trip(sessions):
     db = sessions()
-    order = create_order(db, customer_reference="cust-9", amount_cents=777)
+    order, _ = create_order(db, customer_reference="cust-9", amount_cents=777)
     from app.models import OutboxEvent
 
     event = db.scalar(select(OutboxEvent))
