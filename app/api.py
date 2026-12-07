@@ -274,20 +274,30 @@ def create_app(
                 OutboxEvent.status == OutboxStatus.DEAD
             )
         )
-        published_rows = db.execute(
-            select(OutboxEvent.created_at, OutboxEvent.published_at).where(
+        # Aggregates in SQL: loading every published row to average in
+        # Python made /metrics cost grow with the whole table history.
+        # Latency is avg epoch difference; the expression is the only
+        # dialect-specific part (PostgreSQL extract vs SQLite julianday).
+        if db.bind is not None and db.bind.dialect.name == "postgresql":
+            latency_seconds = func.extract(
+                "epoch", OutboxEvent.published_at - OutboxEvent.created_at
+            )
+        else:
+            latency_seconds = (
+                func.julianday(OutboxEvent.published_at)
+                - func.julianday(OutboxEvent.created_at)
+            ) * 86400.0
+        avg_latency = db.scalar(
+            select(func.avg(latency_seconds)).where(
                 OutboxEvent.status == OutboxStatus.PUBLISHED,
                 OutboxEvent.published_at.is_not(None),
             )
-        ).all()
-        latencies = [
-            (_aware(published) - _aware(created)).total_seconds()
-            for created, published in published_rows
-        ]
-        recent = sum(
-            1
-            for _created, published in published_rows
-            if _aware(published) >= now - timedelta(seconds=60)
+        )
+        recent = db.scalar(
+            select(func.count()).where(
+                OutboxEvent.status == OutboxStatus.PUBLISHED,
+                OutboxEvent.published_at >= now - timedelta(seconds=60),
+            )
         )
         redis_pending = None
         if consumer is not None:
@@ -310,9 +320,9 @@ def create_app(
             or 0,
             "dead_letter_total": counts.get("dead", 0),
             "avg_publish_latency_seconds": (
-                sum(latencies) / len(latencies) if latencies else None
+                float(avg_latency) if avg_latency is not None else None
             ),
-            "publish_rate_last_60s_per_minute": recent,
+            "publish_rate_last_60s_per_minute": recent or 0,
             "redis_pending_count": redis_pending,
             "consumer": {
                 "recovered_total": getattr(consumer, "recovered_total", None),

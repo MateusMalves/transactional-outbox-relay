@@ -192,11 +192,14 @@ ruff format --check app tests scripts migrations
 ```
 
 Covered: order+event atomicity, PEL recovery (dead consumer, crash after
-commit before XACK, min-idle protection), lease claim/expiry/recovery,
+commit before XACK, min-idle protection, empty XAUTOCLAIM page does not
+end the sweep), lease claim/expiry/recovery,
 crash between publish and finalize, concurrent relays and consumers,
 jitter bounds, idempotency replay/conflict/concurrency, cursor
-pagination and filters, readiness 503, expanded metrics, config
-validation, Alembic cycle, README Mermaid syntax guard.
+pagination and filters, readiness 503, expanded metrics (SQL
+aggregates), config
+validation, Alembic cycle on SQLite and PostgreSQL, README Mermaid
+syntax guard.
 
 PostgreSQL and Redis integration tests are gated by `TEST_DATABASE_URL`
 and `TEST_REDIS_URL` and run in CI with real services; they are skipped

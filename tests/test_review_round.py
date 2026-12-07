@@ -100,6 +100,54 @@ def test_pel_dead_consumer_message_recovered_by_another(sessions):
     assert fake.acked == ["1-0"]
 
 
+def test_pel_empty_page_does_not_end_recovery_sweep(sessions):
+    """XAUTOCLAIM may examine a page with no eligible entries and still
+    return a non-zero cursor; entries behind that page must be recovered
+    in the same sweep, not delayed to a later poll."""
+    fake = FakeRedis()
+    for seq in (1, 2, 3):
+        fake.xadd("orders.events", stream_fields(event_id=f"evt-{seq}", sequence=seq))
+    fake.xgroup_create("orders.events", "g1", id="0", mkstream=True)
+    fake.xreadgroup("g1", "c-dead", {"orders.events": ">"}, count=10)
+    fake.advance(120_000)
+    # First page (reclaim_batch=2) holds only in-flight entries: nothing
+    # eligible, but the scan cursor has not wrapped yet.
+    pel = fake.groups["g1"]["pel"]
+    pel["1-0"]["delivered_at_ms"] = fake.now_ms
+    pel["2-0"]["delivered_at_ms"] = fake.now_ms
+    c2 = RedisStreamConsumer(
+        fake,
+        "orders.events",
+        "g1",
+        "c2",
+        sessions,
+        min_idle_ms=60_000,
+        reclaim_batch=2,
+    )
+    assert c2.poll_once() == 1
+    assert c2.recovered_total == 1
+    assert fake.acked == ["3-0"]
+    assert fake.xpending("orders.events", "g1")["pending"] == 2
+
+
+def test_pel_recovery_stops_on_repeated_cursor(sessions):
+    """Safeguard: a server/fake returning the same non-zero cursor
+    forever must not spin the sweep indefinitely."""
+
+    class StuckCursorRedis:
+        def xautoclaim(self, *args, **kwargs):
+            return ["5-0", [], []]
+
+        def xreadgroup(self, *args, **kwargs):
+            return []
+
+    consumer = RedisStreamConsumer(
+        StuckCursorRedis(), "orders.events", "g1", "c2", sessions
+    )
+    assert consumer.poll_once() == 0
+    assert consumer.recovered_total == 0
+
+
 # --- 2/3. Lease claiming + jitter ------------------------------------------
 
 
@@ -345,6 +393,31 @@ def test_metrics_expanded_fields(client):
     assert metrics["publish_rate_last_60s_per_minute"] == 1
     assert metrics["redis_pending_count"] is None  # no consumer wired in tests
     assert metrics["consumer"]["processed_total"] == 0
+
+
+def test_metrics_latency_and_rate_values(client, sessions):
+    """SQL aggregates must return the same values the old Python-side
+    computation did: avg latency over all published, rate over 60s."""
+    client.post("/orders", json={"customer_reference": "cust-1", "amount_cents": 100})
+    client.post("/orders", json={"customer_reference": "cust-2", "amount_cents": 200})
+    client.post("/relay/run-once")
+    now = datetime.now(UTC)
+    db = sessions()
+    events = list(
+        db.scalars(select(OutboxEvent).order_by(OutboxEvent.created_at, OutboxEvent.id))
+    )
+    assert len(events) == 2
+    # Latency 60s, published inside the last-60s window.
+    events[0].created_at = now - timedelta(seconds=90)
+    events[0].published_at = now - timedelta(seconds=30)
+    # Latency 120s, published an hour ago: counts in avg, not in rate.
+    events[1].created_at = now - timedelta(seconds=3720)
+    events[1].published_at = now - timedelta(seconds=3600)
+    db.commit()
+    db.close()
+    metrics = client.get("/metrics").json()
+    assert metrics["avg_publish_latency_seconds"] == pytest.approx(90.0, abs=0.01)
+    assert metrics["publish_rate_last_60s_per_minute"] == 1
 
 
 # --- 11. Config validation ---------------------------------------------------

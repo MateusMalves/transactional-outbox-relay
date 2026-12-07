@@ -4,7 +4,10 @@ Models what the old fake did not: a group only delivers new entries via
 ">", delivered-but-unacked entries sit in the Pending Entries List (PEL)
 owned by the receiving consumer with an idle clock, XACK removes them,
 and XAUTOCLAIM transfers entries idle >= min_idle_time to another
-consumer (resetting idle time, bumping delivery count). Time is manual:
+consumer (resetting idle time, bumping delivery count). XAUTOCLAIM
+pages through the PEL: COUNT bounds entries examined per page and the
+cursor only wraps to "0-0" when the scan is complete, so a page with
+no eligible entries can still return a non-zero cursor. Time is manual:
 advance() moves the clock, so tests are deterministic.
 """
 
@@ -91,12 +94,27 @@ class FakeRedis:
     def xautoclaim(
         self, stream, group, consumer, min_idle_time=0, start_id="0-0", count=50
     ):
+        """Page through the PEL like real XAUTOCLAIM.
+
+        COUNT bounds the entries *examined* in this page, eligible or
+        not. The returned cursor is the last examined id when more PEL
+        entries remain after it, else "0-0" (scan complete). A page can
+        therefore claim nothing yet return a non-zero cursor when every
+        entry it examined was still inside min_idle_time.
+        """
         state = self._group(group)
         fields_by_id = dict(self.stream)
+
+        def sort_key(message_id):
+            major, _, minor = str(message_id).partition("-")
+            return (int(major), int(minor or 0))
+
+        pel_ids = sorted(state["pel"], key=sort_key)
+        if str(start_id) != "0-0":
+            pel_ids = [mid for mid in pel_ids if sort_key(mid) > sort_key(start_id)]
+        page, remaining = pel_ids[:count], pel_ids[count:]
         claimed = []
-        for message_id in list(state["pel"]):
-            if len(claimed) >= count:
-                break
+        for message_id in page:
             entry = state["pel"][message_id]
             idle = self.now_ms - entry["delivered_at_ms"]
             if idle < min_idle_time:
@@ -105,5 +123,5 @@ class FakeRedis:
             entry["delivered_at_ms"] = self.now_ms
             entry["delivery_count"] += 1
             claimed.append((message_id, fields_by_id.get(message_id, {})))
-        # Single-page fake: cursor always wraps to 0-0 like a full scan.
-        return ["0-0", claimed, []]
+        cursor = page[-1] if page and remaining else "0-0"
+        return [cursor, claimed, []]

@@ -1,8 +1,9 @@
 import os
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect, make_url, text
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
@@ -64,3 +65,37 @@ def test_lease_claiming_between_relays_on_postgres(pg_sessions):
     # Leases are committed: a third relay finds nothing claimable yet.
     relay_c = Relay(pg_sessions, InMemoryPublisher(), worker_id="c")
     assert relay_c._claim_next(now) is None
+
+
+def test_alembic_migration_cycle_postgres(monkeypatch):
+    """README claims the Alembic cycle runs on PostgreSQL in CI; this is
+    that test (marked postgres, so the integration job picks it up).
+    Runs in a throwaway schema via search_path so it cannot collide
+    with the relay tests sharing the CI database, and drops it after."""
+    from alembic import command
+    from alembic.config import Config
+
+    schema = f"alembic_test_{uuid.uuid4().hex[:12]}"
+    base_url = make_url(os.environ["TEST_DATABASE_URL"])
+    admin = create_engine(base_url)
+    with admin.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    try:
+        url = base_url.update_query_dict(
+            {"options": f"-c search_path={schema}"}
+        ).render_as_string(hide_password=False)
+        monkeypatch.setenv("DATABASE_URL", url)
+        config = Config("alembic.ini")
+        command.upgrade(config, "head")
+        tables = set(inspect(admin).get_table_names(schema=schema))
+        assert {"orders", "outbox_events", "idempotency_keys"} <= tables
+        command.downgrade(config, "base")
+        tables = set(inspect(admin).get_table_names(schema=schema))
+        assert tables == {"alembic_version"}
+        # Enum types must be gone too, or this second upgrade collides.
+        command.upgrade(config, "head")
+        command.check(config)
+    finally:
+        with admin.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        admin.dispose()

@@ -206,9 +206,22 @@ class RedisStreamConsumer:
         )
 
     def _recover_pending(self, budget: int) -> int:
+        """Sweep the PEL with XAUTOCLAIM until the cursor wraps to 0-0.
+
+        A page may claim nothing (every entry examined was still inside
+        min_idle) yet return a non-zero cursor: more pages remain, so an
+        empty page must NOT end the sweep or entries behind it wait for a
+        later poll. Safeguards against a misbehaving server/fake: stop if
+        the cursor repeats, and cap the number of pages per sweep (the
+        next poll resumes from 0-0, so capping only delays recovery).
+        """
         recovered = 0
         cursor = "0-0"
-        while recovered < budget:
+        seen_cursors = {cursor}
+        max_pages = 1000
+        for _page in range(max_pages):
+            if recovered >= budget:
+                break
             result = self._client.xautoclaim(
                 self._stream,
                 self._group,
@@ -217,14 +230,15 @@ class RedisStreamConsumer:
                 start_id=cursor,
                 count=min(self._reclaim_batch, budget - recovered),
             )
-            cursor, messages = result[0], result[1]
+            cursor, messages = str(result[0]), result[1]
             for message_id, fields in messages or []:
                 if fields:  # empty fields: entry deleted from stream
                     self._process(message_id, fields)
                     recovered += 1
                     self.recovered_total += 1
-            if str(cursor) == "0-0" or not messages:
+            if cursor == "0-0" or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
         return recovered
 
     def poll_once(self, count: int = 50, block_ms: int = 1000) -> int:
